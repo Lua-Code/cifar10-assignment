@@ -1,0 +1,173 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{hyperref}
+
+\title{CIFAR-10 Image Classification:\\k-NN, Loss Functions, and Neural Networks}
+\author{Kevin David \\ 23P0160}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We implement a vectorized k-nearest-neighbor classifier and the multiclass SVM and cross-entropy losses from scratch in NumPy, and train a convolutional network in PyTorch on CIFAR-10. We compare the two classifiers on the test set and on internet images. The k-NN reaches 28.2\% accuracy and the CNN reaches 78.9\%.
+\end{abstract}
+
+\section{Data Preparation}
+CIFAR-10 contains 60{,}000 $32\times32$ RGB images in 10 classes (50{,}000 train, 10{,}000 test). We hold out 5{,}000 training images for validation.
+
+\paragraph{Normalization.} Pixels are scaled to $[0,1]$, then standardized per channel:
+\begin{equation}
+\hat{x}_{c} = \frac{x_{c} - \mu_{c}}{\sigma_{c}}, \quad c \in \{R,G,B\}
+\end{equation}
+where $\mu_c,\sigma_c$ are computed on the training split only. Using test or validation statistics would leak information about unseen data. The same $\mu,\sigma$ are reused for validation, test, and internet images.
+
+\paragraph{Shapes.} k-NN and the loss functions use flattened vectors $\mathbb{R}^{N\times 3072}$. The CNN uses tensors $\mathbb{R}^{N\times 3\times 32\times 32}$, which preserve spatial structure.
+
+\section{k-Nearest Neighbors}
+\subsection{Vectorized L2 distance}
+For a test point $x$ and a training point $y$ (both in $\mathbb{R}^{d}$):
+\begin{equation}
+\|x-y\|_2^2 = \|x\|_2^2 - 2\,x^\top y + \|y\|_2^2 .
+\end{equation}
+For test matrix $X\in\mathbb{R}^{M\times d}$ and training matrix $Y\in\mathbb{R}^{N\times d}$, the full distance matrix is
+\begin{equation}
+D_{ij} = \sqrt{\max\!\Big(0,\; \underbrace{\textstyle\sum_k X_{ik}^2}_{M\times 1} \;-\; 2\,(XY^\top)_{ij} \;+\; \underbrace{\textstyle\sum_k Y_{jk}^2}_{1\times N}\Big)}
+\end{equation}
+Broadcasting handles the two norm terms and one matrix product replaces all loops. The $\max(0,\cdot)$ guards against small negative values from floating-point error.
+
+\subsection{Prediction}
+For each test row, the $k$ smallest entries of $D$ are selected and the predicted label is the majority class among them. Ties are broken by smallest label.
+
+\subsection{Cross-validation}
+We use 5-fold cross-validation on the 5{,}000-image training subset over $k\in\{1,3,5,7,9,11,15,20,30,50\}$. The distance matrix is computed once per fold and reused for all $k$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{figures/knn_cv.png}
+\caption{Cross-validation accuracy vs.\ $k$ (mean $\pm$ std over folds).}
+\end{figure}
+
+The best value was $k=$ 1 with CV accuracy 26.8\%. small $k$ overfits to noise, large $k$ over-smooths decision boundaries.
+
+\section{Loss Functions}
+Let $s_i\in\mathbb{R}^{C}$ be the score vector of sample $i$, $y_i$ its true label, and $N$ the batch size.
+
+\subsection{Multiclass SVM (hinge) loss}
+\begin{equation}
+L_i = \sum_{j\neq y_i}\max\!\big(0,\; s_{ij} - s_{i y_i} + \Delta\big), \qquad
+L = \frac{1}{N}\sum_{i=1}^{N} L_i
+\end{equation}
+The loss is zero only when the correct class beats every other class by at least the margin $\Delta$. We use $\Delta=1$.
+
+\paragraph{Sanity check.} With near-zero random scores each of the $C-1$ terms is about $\Delta$, so $L\approx(C-1)\Delta = 9$ for $C=10$. We measured $L=$ 8.9.
+
+\subsection{Softmax and cross-entropy loss}
+\begin{equation}
+p_{ik} = \frac{e^{s_{ik}}}{\sum_{j=1}^{C} e^{s_{ij}}}, \qquad
+L_i = -\log p_{i y_i}, \qquad
+L = \frac{1}{N}\sum_{i=1}^{N} L_i
+\end{equation}
+
+\paragraph{Numerical stability.} Softmax is invariant to subtracting a constant $c$ from all scores:
+\begin{equation}
+\frac{e^{s_k - c}}{\sum_j e^{s_j - c}}
+= \frac{e^{-c}\,e^{s_k}}{e^{-c}\sum_j e^{s_j}} = p_k .
+\end{equation}
+Choosing $c=\max_j s_j$ makes every exponent $\le 0$ and prevents overflow. Equivalently, the loss can be written as
+\begin{equation}
+L_i = -s_{i y_i} + \log\sum_j e^{s_{ij}},
+\end{equation}
+which avoids taking $\log$ of a tiny probability.
+
+\paragraph{Sanity check.} With near-uniform probabilities, $L\approx\log C=\log 10\approx 2.303$. We measured $L=$ 2.3, and our implementation matches \texttt{torch.nn.CrossEntropyLoss}.
+
+\section{Neural Network Classifier}
+\subsection{Architecture}
+
+\begin{itemize}
+    \item Block 1: Conv(3$\to$32, 3$\times$3, padding=1) $\to$ BatchNorm(32) $\to$ ReLU $\to$ MaxPool(2$\times$2)
+    \item Block 2: Conv(32$\to$64, 3$\times$3, padding=1) $\to$ BatchNorm(64) $\to$ ReLU $\to$ MaxPool(2$\times$2)
+    \item Block 3: Conv(64$\to$128, 3$\times$3, padding=1) $\to$ BatchNorm(128) $\to$ ReLU $\to$ MaxPool(2$\times$2)
+    \item Flatten(2048) $\to$ Dropout($p=0.5$) $\to$ Linear(2048$\to$10)
+\end{itemize}
+
+\paragraph{Design justification.}
+\begin{itemize}
+  \item \textbf{Convolutions} share weights and exploit local spatial structure, so they need far fewer parameters than a fully connected layer on 3072 inputs.
+  \item \textbf{ReLU} avoids saturating gradients and is cheap.
+  \item \textbf{BatchNorm} stabilizes and speeds up training.
+  \item \textbf{MaxPool} gives small translation invariance and reduces computation.
+  \item \textbf{Dropout} reduces overfitting.
+\end{itemize}
+
+\subsection{Training}
+Optimizer: Adam, learning rate $0.001$, batch size 128, 20 epochs, loss: cross-entropy. The checkpoint with the best validation accuracy was kept.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/nn_curves.png}
+\caption{Training and validation loss/accuracy per epoch.}
+\end{figure}
+
+\section{Results and Comparison}
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+Model & Test set size & Accuracy \\
+\midrule
+k-NN ($k=$ 1) & 500 & 28.2\% \\
+CNN & 10{,}000 & 78.9\% \\
+\bottomrule
+\end{tabular}
+\caption{Test accuracy.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.48\linewidth]{figures/knn_cm.png}
+\hfill
+\includegraphics[width=0.48\linewidth]{figures/nn_cm.png}
+\caption{Confusion matrices: k-NN (left), CNN (right).}
+\end{figure}
+
+The CNN outperforms $k$-NN by 50.7 percentage points. Random guessing gives 10\%, so $k$-NN is only modestly better than chance, while the CNN is far above it. The $k$-NN errors are spread widely across classes, since it matches overall color layout: a ship and an airplane on blue backgrounds, or a frog and a deer on green ones, look close in pixel space. The CNN's errors concentrate on semantically similar pairs, mainly cat/dog and, to a lesser degree, automobile/truck and deer/horse. These are classes that differ in fine-grained shape and texture, which a small network trained on $32\times32$ images finds hard to separate.
+
+\section{Internet Image Testing}
+Images were converted to RGB, resized to $32\times32$, and normalized with the training $\mu,\sigma$.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/internet.png}
+\caption{Predictions on internet images.}
+\end{figure}
+
+On the \textbf{5} internet images, $k$-NN classified \textbf{2} correctly and the CNN classified \textbf{4} correctly; the CNN's confidence on its correct predictions was around \textbf{0.88}. Performance on real-world images is expected to be below the test-set figures for two reasons. First, there is a distribution shift: internet photos differ from CIFAR-10 in resolution, aspect ratio, framing, and background clutter. Resizing a large image to $32\times32$ also discards most of the detail and distorts non-square images. Second, $k$-NN is especially fragile here because a change in background color or object position alters the pixel distance far more than a change in the object itself. Failure cases for the CNN were typically \textbf{blurry or too vague}, and a high softmax confidence on a wrong prediction illustrates that confidence is not the same as correctness under distribution shift.
+
+\section{Conceptual Questions}
+\paragraph{Q1. Why is k-NN slow at test time and what does vectorization change?}
+k-NN has no training cost but each query compares against all $N$ training points, costing $O(Nd)$ per query. Vectorization does not change this complexity, but it moves the work into optimized matrix multiplication (BLAS), giving orders-of-magnitude speedups over Python loops.
+
+\paragraph{Q2. Why is k-NN on raw pixels a weak classifier?}
+Pixel-space L2 distance measures low-level appearance, not semantics. Shifting, rotating, or recoloring an object can make it far from images of the same class, while a similar background can make different classes appear close.
+
+\paragraph{Q3. Why compute normalization statistics on the training set only?}
+Using validation or test data would leak information and give optimistic estimates. At deployment, new data must be normalized with fixed training statistics.
+
+\paragraph{Q4. Why subtract the maximum score in softmax?}
+It prevents overflow in $e^{s}$ for large scores without changing the output (shown in Section 3.2).
+
+\paragraph{Q5. Hinge loss vs.\ cross-entropy?}
+Hinge loss only requires the correct class to beat others by a margin and is indifferent beyond it. Cross-entropy always pushes the correct-class probability toward 1 and yields calibrated probabilities.
+
+\paragraph{Q6. Why does the CNN outperform k-NN?}
+It learns hierarchical features (edges $\to$ textures $\to$ parts) that are more invariant to translation and lighting, and it compresses the training set into weights, so inference is cheap.
+
+
+
+\end{document}
